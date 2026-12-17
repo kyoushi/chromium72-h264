@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Launch a specific major version of Chromium for testing.
+#
+#   chrome-version <milestone> [chrome args...]   e.g.  chrome-version 72 https://example.com
+#   chrome-version --list                          show installed versions
+#   chrome-version --remove <milestone>            delete an installed version
+#
+# Builds come from Google's Chromium snapshot archive (chromium-browser-snapshots),
+# picking the last Linux snapshot at or before the milestone's branch point.
+# Each version gets its own install dir and its own throwaway-able profile, so it
+# never touches your normal Chrome profile.
+set -euo pipefail
+
+ROOT="${CHROME_VERSIONS_DIR:-$HOME/.local/share/chrome-versions}"
+BUCKET="https://www.googleapis.com/storage/v1/b/chromium-browser-snapshots/o"
+DL="https://storage.googleapis.com/chromium-browser-snapshots"
+PLATFORM="Linux_x64"
+
+die() { echo "chrome-version: $*" >&2; exit 1; }
+
+case "${1:-}" in
+  ""|-h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --list)
+    for d in "$ROOT"/*/; do
+      [[ -f "$d/VERSION" ]] && printf '%-4s %s\n' "$(basename "$d")" "$(cat "$d/VERSION")"
+    done 2>/dev/null; exit 0 ;;
+  --remove)
+    [[ "${2:-}" =~ ^[0-9]+$ ]] || die "usage: --remove <milestone>"
+    rm -rf -- "${ROOT:?}/$2"; echo "Removed Chrome $2"; exit 0 ;;
+esac
+
+M="$1"; shift
+[[ "$M" =~ ^[0-9]+$ ]] || die "milestone must be a number, e.g. 72"
+DIR="$ROOT/$M"
+BIN="$DIR/chrome-linux/chrome"
+
+if [[ ! -x "$BIN" ]]; then
+  command -v jq >/dev/null || die "jq is required"
+  echo "Chrome $M not installed yet, looking it up..." >&2
+
+  POS=$(curl -fsS "https://chromiumdash.appspot.com/fetch_milestones" \
+        | jq -r --argjson m "$M" '.[] | select(.milestone==$m) | .chromium_main_branch_position // empty')
+  [[ -n "$POS" ]] || die "no branch position found for milestone $M"
+
+  # Find the newest snapshot <= POS. Widen the listing prefix until something matches.
+  SNAP=""
+  for cut in 1 2 3 4; do
+    prefix="${POS:0:$((${#POS}-cut))}"
+    SNAP=$(curl -fsS "$BUCKET?delimiter=/&prefix=$PLATFORM/$prefix&fields=prefixes" \
+           | jq -r --argjson p "$POS" '[.prefixes[]? | split("/")[1] | tonumber | select(. <= $p)] | max // empty')
+    [[ -n "$SNAP" ]] && break
+  done
+  [[ -n "$SNAP" ]] || die "no $PLATFORM snapshot found near position $POS"
+
+  echo "Downloading Chromium snapshot $SNAP (branch point $POS)..." >&2
+  TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+  curl -fL --progress-bar -o "$TMP/chrome.zip" "$DL/$PLATFORM/$SNAP/chrome-linux.zip"
+  mkdir -p "$DIR"
+  unzip -q -o "$TMP/chrome.zip" -d "$DIR"
+  "$BIN" --version > "$DIR/VERSION" 2>/dev/null || echo "snapshot $SNAP" > "$DIR/VERSION"
+  echo "Installed: $(cat "$DIR/VERSION")" >&2
+fi
+
+EXTRA=()
+# Builds older than ~M96 have a seccomp sandbox that predates glibc's use of clone3
+# and newer syscalls, so they hang on a modern system. Fine for a test browser.
+(( M < 96 )) && EXTRA+=(--no-sandbox --test-type)  # --test-type hides the "unsupported flag" bar
+
+exec "$BIN" \
+  --user-data-dir="$DIR/profile" \
+  "${EXTRA[@]}" \
+  --no-first-run --no-default-browser-check \
+  "$@"
